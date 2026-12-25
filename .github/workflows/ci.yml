@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  go-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,3 +27,25 @@ jobs:
 
       - name: Verify production binary build
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tapdesk-relay .
+
+  cloudflare-typecheck:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck

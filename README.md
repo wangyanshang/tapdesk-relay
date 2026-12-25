@@ -3,17 +3,47 @@
 [![CI](https://github.com/wangyanshang/tapdesk-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/wangyanshang/tapdesk-relay/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Zero-knowledge, stateless WebSocket signaling and ciphertext relay for [TapDesk](https://gettapdesk.com).**
+**Zero-knowledge, stateless WebSocket signaling and ciphertext relay for [TapDesk](https://wangyanshang.github.io/tapdesk/).**
 
 `tapdesk-relay` lets your phone reach your Mac or Windows PC over 5G/cellular or restrictive NATs without opening firewall ports or installing a VPN — while never seeing your pairing secret, desktop credentials, screen pixels, keystrokes, or clipboard data.
 
 - **Zero-Knowledge Ciphertext Forwarding:** Every tunnel frame is end-to-end encrypted between your phone and computer using **MT3E** (ephemeral Curve25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic sequence anti-replay). The relay only forwards opaque binary WebSocket frames.
-- **Zero-Account, Stateless & Lightweight:** No database, no user accounts, no disk writes. Runs comfortably inside a **64 MiB** soft heap limit on a small $5/month VPS.
-- **100% Protocol v3 Compatible:** Drop-in compatible with TapDesk Mac Companion (`2.3.1+`), Windows Companion (`1.0.1+`), iOS, Android, and HarmonyOS clients.
+- **$0 Serverless or Lightweight Docker:** Deploy free on **Cloudflare Workers (SQLite Hibernatable Durable Objects — no credit card, 0ms cold start)**, on **Render Free**, or self-host the 64 MiB Go binary via Docker Compose.
+- **100% Protocol v3 Compatible:** Both the Go server and the Cloudflare Workers Durable Object implementation pass the exact same `cmd/e2e-probe` wire contract and work seamlessly with TapDesk Mac Companion (`2.3.1+`), Windows Companion (`1.0.1+`), and mobile clients.
 
 ---
 
-## Quick Start (1-Command Self-Host with Docker)
+## Option 1: $0 Deploy on Cloudflare Workers (Recommended — No Credit Card, 0ms Cold Start)
+
+The [`cloudflare/`](cloudflare/) directory contains a complete TypeScript Worker + SQLite-backed Hibernatable Durable Object implementation of Relay Protocol v3 (`new_sqlite_classes` runs on the **Workers Free Plan with zero credit card required**). Idle host connections hibernate with `0` duration billing and wake instantaneously on incoming messages.
+
+```bash
+git clone https://github.com/wangyanshang/tapdesk-relay.git
+cd tapdesk-relay/cloudflare
+npm install
+npx wrangler login
+npx wrangler deploy
+```
+
+Wrangler prints your live HTTPS/WSS URL (for example `https://tapdesk-relay.<your-subdomain>.workers.dev`). Verify it:
+
+```bash
+curl https://tapdesk-relay.<your-subdomain>.workers.dev/health
+```
+
+Run the Go end-to-end wire probe locally against `wrangler dev`:
+
+```bash
+# Terminal 1
+cd cloudflare && npx wrangler dev --port 18911
+
+# Terminal 2
+go run ./cmd/e2e-probe -base http://127.0.0.1:18911
+```
+
+---
+
+## Option 2: Self-Host with Docker Compose (1 Command)
 
 ```bash
 git clone https://github.com/wangyanshang/tapdesk-relay.git
@@ -56,6 +86,14 @@ relay.example.com {
 
 > **Note for Docker reverse proxies:** The provided `Dockerfile` and `docker-compose.yml` set `TRUST_PROXY_HEADERS=private` so `X-Real-IP` / `X-Forwarded-For` headers sent by Caddy/Nginx on a Docker bridge network are honored for per-IP pairing rate limiting.
 
+---
+
+## Option 3: $0 Backup Deploy on Render Free (Docker Blueprint)
+
+This repository includes [`render.yaml`](render.yaml) for one-click deployment on Render's Free Docker Web Service tier (no credit card required).
+
+> **Cold-start note:** Render Free instances spin down after **15 minutes of inactivity** and take ~30–50 seconds to wake on the first request. For instant 0ms always-on wakeups at $0, use **Option 1 (Cloudflare Workers)** above.
+
 ### Building From Source (Go 1.24+)
 
 ```bash
@@ -63,23 +101,17 @@ go build -trimpath -ldflags="-s -w" -o tapdesk-relay .
 PORT=18910 ./tapdesk-relay
 ```
 
-You can also override the bind address directly with the `-listen` flag:
-
-```bash
-./tapdesk-relay -listen 0.0.0.0:18910
-```
-
 ---
 
 ## Configuring TapDesk Clients for Your Custom Relay
 
-1. Deploy `tapdesk-relay` behind HTTPS/WSS (for example, `https://relay.example.com/` or `wss://relay.example.com/`).
-2. In **TapDesk Mac Companion (`v2.3.1+`)**, open **Details → Built-in 5G Relay**, enter your relay base URL (e.g. `https://relay.example.com/` or `wss://relay.example.com/`), and click **Apply**.
-3. Pair your phone via **QR code** or **6-digit pairing code** — the custom `relayUrl` is embedded in the zero-password pairing bundle (`rl=` / `PairingBundle.relayUrl`), so your mobile client automatically uses your self-hosted relay for all future 5G sessions.
+1. Deploy `tapdesk-relay` via Cloudflare Workers (`https://tapdesk-relay.<subdomain>.workers.dev/`) or Docker behind HTTPS/WSS.
+2. In **TapDesk Mac Companion (`v2.3.1+`)**, open **Details → Built-in 5G Relay**, paste your relay base URL, and click **Apply**.
+3. Pair your phone via **QR code** or **6-digit pairing code** — the custom `relayUrl` is embedded in the zero-password pairing bundle (`rl=` / `PairingBundle.relayUrl`), so your mobile client automatically uses your relay for all future 5G sessions.
 
 ---
 
-## Environment Variables
+## Environment Variables (Go Server)
 
 All operational limits, fair-use rate limits, and timeouts are configurable via environment variables. Durations accept Go duration syntax (`10s`, `2m`, `10m`).
 
@@ -130,7 +162,7 @@ go vet ./...
 go test -race -v ./...
 ```
 
-Run the live end-to-end probe against a running relay instance:
+Run the live end-to-end probe against any running Go or Cloudflare Workers relay:
 
 ```bash
 go run ./cmd/e2e-probe -base http://127.0.0.1:18910
@@ -138,9 +170,10 @@ go run ./cmd/e2e-probe -base http://127.0.0.1:18910
 
 ---
 
-## Security
+## Security & Support
 
-Read [SECURITY.md](SECURITY.md) for the complete cryptographic architecture whitepaper (Curve25519 + HKDF-SHA256 + AES-256-GCM zero-knowledge ciphertext forwarding, threat model, and responsible disclosure contact).
+- Security Whitepaper & Disclosure: [SECURITY.md](SECURITY.md) & [GitHub Private Security Advisories](https://github.com/wangyanshang/tapdesk-relay/security/advisories/new)
+- Support & Bug Reports: [GitHub Issues](https://github.com/wangyanshang/tapdesk-relay/issues)
 
 ## License
 

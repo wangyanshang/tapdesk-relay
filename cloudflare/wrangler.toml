@@ -1,0 +1,26 @@
+name = "tapdesk-relay"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+workers_dev = true
+
+[vars]
+MAX_REGISTERED_HOSTS = "1000"
+MAX_ACTIVE_TUNNELS = "50"
+MAX_TUNNELS_PER_HOST = "4"
+MAX_CONTROL_TEXT_BYTES = "65536"
+MAX_BINARY_FRAME_BYTES = "4194304"
+PAIR_RATE_LIMIT_PER_MIN = "10"
+HOST_HEARTBEAT_TTL_SEC = "75"
+PAIR_JOIN_TIMEOUT_MS = "8000"
+PAIR_IDLE_TIMEOUT_MS = "120000"
+TUNNEL_JOIN_TIMEOUT_MS = "10000"
+TUNNEL_IDLE_TIMEOUT_MS = "600000"
+
+[[durable_objects.bindings]]
+name = "RELAY_HUB"
+class_name = "TapDeskRelayHub"
+
+# SQLite-backed Durable Object enables $0 Cloudflare Workers Free Plan (no credit card required).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TapDeskRelayHub"]

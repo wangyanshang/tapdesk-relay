@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: tapdesk-relay
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: TRUST_PROXY_HEADERS
+        value: all
+      - key: MAX_REGISTERED_HOSTS
+        value: "1000"
+      - key: MAX_ACTIVE_TUNNELS
+        value: "50"
+      - key: MAX_TUNNELS_PER_HOST
+        value: "4"
+      - key: MAX_TUNNEL_BYTES_PER_SEC
+        value: "2621440"
+      - key: PAIR_RATE_LIMIT_PER_MIN
+        value: "10"
+      - key: MEMORY_LIMIT_MIB
+        value: "64"

@@ -89,6 +89,6 @@ After `/ws/tunnel` sends `{"type":"tunnel.ready"}` to both peers, the relay swit
 
 If you discover a security vulnerability in `tapdesk-relay` or the TapDesk protocol, please report it privately rather than opening a public GitHub issue:
 
-- **Security Contact:** `support@gettapdesk.com`
+- **Private Security Advisory:** https://github.com/wangyanshang/tapdesk-relay/security/advisories/new
 - Please include steps to reproduce, affected versions, and any proof-of-concept details.
 - We acknowledge security reports within **48 hours** and coordinate responsible disclosure once a fix is verified.
