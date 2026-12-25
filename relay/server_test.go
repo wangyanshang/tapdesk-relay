@@ -36,9 +36,22 @@ func makePairSlotHash(code string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+const testHealthAdminToken = "test-admin-health-token-v310"
+
+func newTestConfig() Config {
+	cfg := DefaultConfig()
+	cfg.HealthAdminToken = testHealthAdminToken
+	return cfg
+}
+
 func fetchHealth(t *testing.T, ts *httptest.Server) HealthResponse {
 	t.Helper()
-	resp, err := http.Get(ts.URL + "/health")
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
+	if err != nil {
+		t.Fatalf("NewRequest /health failed: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testHealthAdminToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET /health failed: %v", err)
 	}
@@ -132,6 +145,9 @@ func TestConfigFromEnvAndListenAddr(t *testing.T) {
 	t.Setenv("MAX_TUNNELS_PER_HOST", "2")
 	t.Setenv("MAX_TUNNEL_BYTES_PER_SEC", "1048576")
 	t.Setenv("PAIR_RATE_LIMIT_PER_MIN", "6")
+	t.Setenv("HOST_RATE_LIMIT_PER_MIN", "15")
+	t.Setenv("TUNNEL_RATE_LIMIT_PER_MIN", "45")
+	t.Setenv("HEALTH_ADMIN_TOKEN", "unit-test-bearer")
 	t.Setenv("WRITE_TIMEOUT", "15s")
 	t.Setenv("READ_HEADER_TIMEOUT", "5s")
 	t.Setenv("TUNNEL_IDLE_TIMEOUT", "5m")
@@ -145,8 +161,11 @@ func TestConfigFromEnvAndListenAddr(t *testing.T) {
 	if cfg.MaxRegisteredHosts != 250 || cfg.MaxActiveTunnels != 25 || cfg.MaxTunnelsPerHost != 2 {
 		t.Fatalf("unexpected limits: %+v", cfg)
 	}
-	if cfg.MaxTunnelBytesPerSec != 1048576 || cfg.PairRateLimitPerMin != 6 {
+	if cfg.MaxTunnelBytesPerSec != 1048576 || cfg.PairRateLimitPerMin != 6 || cfg.HostRateLimitPerMin != 15 || cfg.TunnelRateLimitPerMin != 45 {
 		t.Fatalf("unexpected rate limits: %+v", cfg)
+	}
+	if cfg.HealthAdminToken != "unit-test-bearer" {
+		t.Fatalf("unexpected HealthAdminToken: %q", cfg.HealthAdminToken)
 	}
 	if cfg.WriteTimeout != 15*time.Second || cfg.ReadHeaderTimeout != 5*time.Second || cfg.TunnelIdleTimeout != 5*time.Minute {
 		t.Fatalf("unexpected timeouts: %+v", cfg)
@@ -174,14 +193,53 @@ func TestConfigFromEnvAndListenAddr(t *testing.T) {
 }
 
 func TestHealthEndpoint(t *testing.T) {
-	srv := NewServer(DefaultConfig())
+	srv := NewServer(newTestConfig())
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	// 1. Public unauthenticated /health MUST be minimal (no host/tunnel/memory/uptime keys).
+	pubResp, err := http.Get(ts.URL + "/health")
+	if err != nil {
+		t.Fatalf("public GET /health failed: %v", err)
+	}
+	defer pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("public GET /health status = %d, want 200", pubResp.StatusCode)
+	}
+	var pubMap map[string]any
+	if err := json.NewDecoder(pubResp.Body).Decode(&pubMap); err != nil {
+		t.Fatalf("decode public /health: %v", err)
+	}
+	if pubMap["ok"] != true || pubMap["service"] != ServiceName || pubMap["version"] != "3.1.0" {
+		t.Fatalf("unexpected public /health payload: %+v", pubMap)
+	}
+	for _, hidden := range []string{"registeredHosts", "activeTunnels", "memoryAllocBytes", "uptimeSec"} {
+		if _, leaked := pubMap[hidden]; leaked {
+			t.Fatalf("public /health leaked private metric %q: %+v", hidden, pubMap)
+		}
+	}
+
+	// 2. Wrong bearer token still receives minimal response only.
+	badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
+	badReq.Header.Set("Authorization", "Bearer wrong-token")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("wrong-token GET /health failed: %v", err)
+	}
+	defer badResp.Body.Close()
+	var badMap map[string]any
+	if err := json.NewDecoder(badResp.Body).Decode(&badMap); err != nil {
+		t.Fatalf("decode wrong-token /health: %v", err)
+	}
+	if _, leaked := badMap["registeredHosts"]; leaked {
+		t.Fatalf("wrong-token /health leaked registeredHosts: %+v", badMap)
+	}
+
+	// 3. Valid HEALTH_ADMIN_TOKEN bearer receives detailed metrics.
 	h := fetchHealth(t, ts)
 	if !h.OK || h.Service != ServiceName || h.Version != Version {
-		t.Fatalf("unexpected health response: %+v", h)
+		t.Fatalf("unexpected authed health response: %+v", h)
 	}
 	if h.RegisteredHosts != 0 || h.ActiveTunnels != 0 || h.MemoryAllocBytes == 0 {
 		t.Fatalf("unexpected initial counters: %+v", h)
@@ -198,7 +256,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestHostRegisterHeartbeatAndReplacement(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := newTestConfig()
 	cfg.MaxRegisteredHosts = 2
 	srv := NewServer(cfg)
 	defer srv.Close()
@@ -614,7 +672,7 @@ func openTunnelPair(t *testing.T, ts *httptest.Server, hostCtrl *websocket.Conn,
 }
 
 func TestTunnelBidirectional1MBStreamOrderAndCleanup(t *testing.T) {
-	srv := NewServer(DefaultConfig())
+	srv := NewServer(newTestConfig())
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -715,7 +773,7 @@ func TestTunnelBidirectional1MBStreamOrderAndCleanup(t *testing.T) {
 }
 
 func TestTunnelLimitsPerHostAndGlobal(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := newTestConfig()
 	cfg.MaxTunnelsPerHost = 4
 	cfg.MaxActiveTunnels = 5
 	srv := NewServer(cfg)
@@ -779,7 +837,7 @@ func TestTunnelLimitsPerHostAndGlobal(t *testing.T) {
 }
 
 func TestTunnelIdleTimeoutAndByteLimiter(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := newTestConfig()
 	cfg.TunnelIdleTimeout = 220 * time.Millisecond
 	srv := NewServer(cfg)
 	defer srv.Close()
@@ -834,7 +892,7 @@ func TestTunnelIdleTimeoutAndByteLimiter(t *testing.T) {
 }
 
 func TestConcurrentHostsPairsAndTunnelsRace(t *testing.T) {
-	srv := NewServer(DefaultConfig())
+	srv := NewServer(newTestConfig())
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -962,4 +1020,118 @@ func TestConcurrentHostsPairsAndTunnelsRace(t *testing.T) {
 	}
 
 	waitHealth(t, ts, 0, 0)
+}
+
+func TestHostAndTunnelFloodRateLimit(t *testing.T) {
+	cfg := newTestConfig()
+	cfg.HostRateLimitPerMin = 3
+	cfg.TunnelRateLimitPerMin = 4
+	srv := NewServer(cfg)
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /ws/host flood from single IP gets HTTP 429 on 4th connection.
+	attackerHdr := http.Header{"X-Real-IP": {"198.51.100.55"}}
+	for i := 0; i < 3; i++ {
+		c, resp, err := websocket.DefaultDialer.Dial(wsURL(ts, "/ws/host"), attackerHdr)
+		if err != nil {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("/ws/host %d/3 should pass, got err=%v status=%d", i+1, err, status)
+		}
+		_ = c.Close()
+	}
+	c4, resp4, err := websocket.DefaultDialer.Dial(wsURL(ts, "/ws/host"), attackerHdr)
+	if err == nil {
+		_ = c4.Close()
+		t.Fatalf("4th /ws/host from same IP should be rate-limited")
+	}
+	if resp4 == nil || resp4.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 429 on /ws/host flood, got resp=%v err=%v", resp4, err)
+	}
+	// Different IP is unaffected.
+	otherHost, _, err := websocket.DefaultDialer.Dial(wsURL(ts, "/ws/host"), http.Header{"X-Real-IP": {"198.51.100.56"}})
+	if err != nil {
+		t.Fatalf("different IP /ws/host should not be limited: %v", err)
+	}
+	_ = otherHost.Close()
+
+	// 2. /ws/tunnel flood from single IP gets HTTP 429 on 5th connection.
+	probeHdr := http.Header{"X-Real-IP": {"198.51.100.77"}}
+	for i := 0; i < 4; i++ {
+		c, resp, err := websocket.DefaultDialer.Dial(
+			wsURL(ts, "/ws/tunnel?role=client&hostId=missing&auth=bad&target=rfb"),
+			probeHdr,
+		)
+		if err != nil {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("/ws/tunnel %d/4 should pass rate limit, got err=%v status=%d", i+1, err, status)
+		}
+		expectCloseCode(t, c, CloseNotFound, "host_offline")
+		_ = c.Close()
+	}
+	t5, resp5, err := websocket.DefaultDialer.Dial(
+		wsURL(ts, "/ws/tunnel?role=client&hostId=missing&auth=bad&target=rfb"),
+		probeHdr,
+	)
+	if err == nil {
+		_ = t5.Close()
+		t.Fatalf("5th /ws/tunnel from same IP should be rate-limited")
+	}
+	if resp5 == nil || resp5.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 429 on /ws/tunnel flood, got resp=%v err=%v", resp5, err)
+	}
+}
+
+func TestTunnelBandwidthCapLiveThrottle(t *testing.T) {
+	cfg := newTestConfig()
+	cfg.MaxTunnelBytesPerSec = 160 * 1024 // 160 KiB/s
+	srv := NewServer(cfg)
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	auth := makeHostAuthToken([]byte("bw-cap-test-shared-key-32-bytes!"))
+	hostCtrl := registerHost(t, ts, "host-bw", auth, "", "")
+	defer hostCtrl.Close()
+
+	c, h, _ := openTunnelPair(t, ts, hostCtrl, "host-bw", auth, "rfb")
+	defer c.Close()
+	defer h.Close()
+
+	// Send 192 KiB (6 x 32 KiB) at 160 KiB/s (with 500ms burst = 80 KiB -> ~700ms minimum).
+	chunk := bytes.Repeat([]byte{0x5A}, 32*1024)
+	start := time.Now()
+	errCh := make(chan error, 1)
+	go func() {
+		for i := 0; i < 6; i++ {
+			if err := h.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+
+	gotBytes := 0
+	for gotBytes < 6*32*1024 {
+		mt, data, err := c.ReadMessage()
+		if err != nil || mt != websocket.BinaryMessage {
+			t.Fatalf("read throttled frame failed: mt=%d err=%v", mt, err)
+		}
+		gotBytes += len(data)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("write throttled frames failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("live tunnel did not enforce MaxTunnelBytesPerSec: transferred %dB in %v", gotBytes, elapsed)
+	}
 }

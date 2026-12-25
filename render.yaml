@@ -18,5 +18,9 @@ services:
         value: "2621440"
       - key: PAIR_RATE_LIMIT_PER_MIN
         value: "10"
+      - key: HOST_RATE_LIMIT_PER_MIN
+        value: "30"
+      - key: TUNNEL_RATE_LIMIT_PER_MIN
+        value: "60"
       - key: MEMORY_LIMIT_MIB
         value: "64"

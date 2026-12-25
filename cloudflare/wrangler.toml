@@ -3,13 +3,22 @@ main = "src/index.ts"
 compatibility_date = "2025-04-01"
 workers_dev = true
 
+# -----------------------------------------------------------------------------
+# Default Free-Tier Configuration ($0/mo, no credit card required)
+# Sharded across 16 Durable Object isolates (`shard-0`..`shard-15`) plus
+# lightweight pairing-code directory buckets (`pair-dir-0`..`pair-dir-15`).
+# -----------------------------------------------------------------------------
 [vars]
+SHARD_COUNT = "16"
 MAX_REGISTERED_HOSTS = "1000"
 MAX_ACTIVE_TUNNELS = "50"
 MAX_TUNNELS_PER_HOST = "4"
+MAX_TUNNEL_BYTES_PER_SEC = "2621440"
 MAX_CONTROL_TEXT_BYTES = "65536"
 MAX_BINARY_FRAME_BYTES = "4194304"
 PAIR_RATE_LIMIT_PER_MIN = "10"
+HOST_RATE_LIMIT_PER_MIN = "30"
+TUNNEL_RATE_LIMIT_PER_MIN = "60"
 HOST_HEARTBEAT_TTL_SEC = "75"
 PAIR_JOIN_TIMEOUT_MS = "8000"
 PAIR_IDLE_TIMEOUT_MS = "120000"
@@ -21,6 +30,31 @@ name = "RELAY_HUB"
 class_name = "TapDeskRelayHub"
 
 # SQLite-backed Durable Object enables $0 Cloudflare Workers Free Plan (no credit card required).
+# v3.1.0 reuses `TapDeskRelayHub` across sharded names (`shard-*` / `pair-dir-*`) with zero migration break.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["TapDeskRelayHub"]
+
+# -----------------------------------------------------------------------------
+# Paid-Tier Production Launch Template (Cloudflare Workers Paid $5/mo)
+# Uncomment when upgrading for viral launch traffic (HN / Product Hunt / App Store)
+# and bind a clean custom domain instead of *.workers.dev:
+#
+# workers_dev = false
+# routes = ["relay.tapdesk.app/*"]
+# # Or using Cloudflare Custom Domains:
+# # routes = [{ pattern = "relay.tapdesk.app", custom_domain = true }]
+#
+# [vars]
+# SHARD_COUNT = "16"
+# MAX_REGISTERED_HOSTS = "10000"
+# MAX_ACTIVE_TUNNELS = "500"
+# MAX_TUNNELS_PER_HOST = "4"
+# MAX_TUNNEL_BYTES_PER_SEC = "2621440"
+# PAIR_RATE_LIMIT_PER_MIN = "10"
+# HOST_RATE_LIMIT_PER_MIN = "30"
+# TUNNEL_RATE_LIMIT_PER_MIN = "60"
+#
+# Optional: gate detailed /health metrics behind an admin bearer token (never commit plaintext):
+#   npx wrangler secret put HEALTH_ADMIN_TOKEN
+# -----------------------------------------------------------------------------

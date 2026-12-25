@@ -10,28 +10,30 @@ import (
 
 const (
 	ServiceName = "tapdesk-relay"
-	Version     = "3.0.0"
+	Version     = "3.1.0"
 
-	DefaultListenAddr           = "127.0.0.1:18910"
-	DefaultMaxRegisteredHosts   = 1000
-	DefaultMaxActiveTunnels     = 50
-	DefaultMaxTunnelsPerHost    = 4
-	DefaultMaxTunnelBytesPerSec = 2_621_440 // 2.5 MiB/s per direction
-	DefaultMaxControlTextBytes  = 64 * 1024
-	DefaultMaxBinaryFrameBytes  = 4 * 1024 * 1024
-	DefaultTunnelIdleTimeout    = 10 * time.Minute
-	DefaultHostHeartbeatTimeout = 75 * time.Second
-	DefaultHostRegisterTimeout  = 15 * time.Second
-	DefaultPairJoinTimeout      = 8 * time.Second
-	DefaultPairIdleTimeout      = 2 * time.Minute
-	DefaultTunnelJoinTimeout    = 10 * time.Second
-	DefaultPairRateLimitPerMin  = 10
-	DefaultWriteTimeout         = 30 * time.Second
-	DefaultControlWriteTimeout  = 10 * time.Second
-	DefaultReadHeaderTimeout    = 10 * time.Second
-	DefaultHTTPIdleTimeout      = 120 * time.Second
-	DefaultMemoryLimitBytes     = 64 * 1024 * 1024 // 64 MiB soft heap guardrail
-	DefaultTrustProxyHeaders    = "loopback"
+	DefaultListenAddr            = "127.0.0.1:18910"
+	DefaultMaxRegisteredHosts    = 10000
+	DefaultMaxActiveTunnels      = 500
+	DefaultMaxTunnelsPerHost     = 4
+	DefaultMaxTunnelBytesPerSec  = 2_621_440 // 2.5 MiB/s per direction
+	DefaultMaxControlTextBytes   = 64 * 1024
+	DefaultMaxBinaryFrameBytes   = 4 * 1024 * 1024
+	DefaultTunnelIdleTimeout     = 10 * time.Minute
+	DefaultHostHeartbeatTimeout  = 75 * time.Second
+	DefaultHostRegisterTimeout   = 15 * time.Second
+	DefaultPairJoinTimeout       = 8 * time.Second
+	DefaultPairIdleTimeout       = 2 * time.Minute
+	DefaultTunnelJoinTimeout     = 10 * time.Second
+	DefaultPairRateLimitPerMin   = 10
+	DefaultHostRateLimitPerMin   = 30
+	DefaultTunnelRateLimitPerMin = 60
+	DefaultWriteTimeout          = 30 * time.Second
+	DefaultControlWriteTimeout   = 10 * time.Second
+	DefaultReadHeaderTimeout     = 10 * time.Second
+	DefaultHTTPIdleTimeout       = 120 * time.Second
+	DefaultMemoryLimitBytes      = 256 * 1024 * 1024 // 256 MiB soft heap guardrail
+	DefaultTrustProxyHeaders     = "loopback"
 )
 
 // Config holds all operational limits, timeouts, and proxy settings for the relay server.
@@ -48,12 +50,18 @@ type Config struct {
 	PairJoinTimeout      time.Duration
 	PairIdleTimeout      time.Duration
 	TunnelJoinTimeout    time.Duration
-	PairRateLimitPerMin  int
-	WriteTimeout         time.Duration
-	ControlWriteTimeout  time.Duration
-	ReadHeaderTimeout    time.Duration
-	HTTPIdleTimeout      time.Duration
-	MemoryLimitBytes     int64
+	PairRateLimitPerMin   int
+	HostRateLimitPerMin   int
+	TunnelRateLimitPerMin int
+	WriteTimeout          time.Duration
+	ControlWriteTimeout   time.Duration
+	ReadHeaderTimeout     time.Duration
+	HTTPIdleTimeout       time.Duration
+	MemoryLimitBytes      int64
+	// HealthAdminToken optionally gates detailed /health metrics behind
+	// `Authorization: Bearer <HEALTH_ADMIN_TOKEN>`. When empty, /health returns
+	// only minimal `{ok, service, version}`.
+	HealthAdminToken string
 	// TrustProxyHeaders controls when X-Real-IP / X-Forwarded-For are honored:
 	// "loopback" (default), "private" (loopback + RFC1918/ULA, ideal behind Docker Caddy/Nginx),
 	// "all" (always trust), or "none" (never trust).
@@ -75,8 +83,10 @@ func DefaultConfig() Config {
 		PairJoinTimeout:      DefaultPairJoinTimeout,
 		PairIdleTimeout:      DefaultPairIdleTimeout,
 		TunnelJoinTimeout:    DefaultTunnelJoinTimeout,
-		PairRateLimitPerMin:  DefaultPairRateLimitPerMin,
-		WriteTimeout:         DefaultWriteTimeout,
+		PairRateLimitPerMin:   DefaultPairRateLimitPerMin,
+		HostRateLimitPerMin:   DefaultHostRateLimitPerMin,
+		TunnelRateLimitPerMin: DefaultTunnelRateLimitPerMin,
+		WriteTimeout:          DefaultWriteTimeout,
 		ControlWriteTimeout:  DefaultControlWriteTimeout,
 		ReadHeaderTimeout:    DefaultReadHeaderTimeout,
 		HTTPIdleTimeout:      DefaultHTTPIdleTimeout,
@@ -127,6 +137,12 @@ func ConfigFromEnv() (Config, error) {
 	if cfg.PairRateLimitPerMin, err = envInt("PAIR_RATE_LIMIT_PER_MIN", cfg.PairRateLimitPerMin); err != nil {
 		return cfg, err
 	}
+	if cfg.HostRateLimitPerMin, err = envInt("HOST_RATE_LIMIT_PER_MIN", cfg.HostRateLimitPerMin); err != nil {
+		return cfg, err
+	}
+	if cfg.TunnelRateLimitPerMin, err = envInt("TUNNEL_RATE_LIMIT_PER_MIN", cfg.TunnelRateLimitPerMin); err != nil {
+		return cfg, err
+	}
 	if cfg.TunnelIdleTimeout, err = envDuration("TUNNEL_IDLE_TIMEOUT", cfg.TunnelIdleTimeout); err != nil {
 		return cfg, err
 	}
@@ -170,6 +186,7 @@ func ConfigFromEnv() (Config, error) {
 			return cfg, fmt.Errorf("TRUST_PROXY_HEADERS must be one of loopback, private, all, none (got %q)", tp)
 		}
 	}
+	cfg.HealthAdminToken = strings.TrimSpace(os.Getenv("HEALTH_ADMIN_TOKEN"))
 
 	return cfg.withDefaults(), nil
 }
@@ -253,6 +270,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PairRateLimitPerMin <= 0 {
 		c.PairRateLimitPerMin = def.PairRateLimitPerMin
+	}
+	if c.HostRateLimitPerMin <= 0 {
+		c.HostRateLimitPerMin = def.HostRateLimitPerMin
+	}
+	if c.TunnelRateLimitPerMin <= 0 {
+		c.TunnelRateLimitPerMin = def.TunnelRateLimitPerMin
 	}
 	if c.WriteTimeout <= 0 {
 		c.WriteTimeout = def.WriteTimeout

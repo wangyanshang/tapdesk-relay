@@ -17,7 +17,14 @@ const (
 	CloseTooManyRequests = 4429
 )
 
-// HealthResponse matches GET /health.
+// MinimalHealthResponse matches unauthenticated GET /health.
+type MinimalHealthResponse struct {
+	OK      bool   `json:"ok"`
+	Service string `json:"service"`
+	Version string `json:"version"`
+}
+
+// HealthResponse matches admin-authenticated GET /health (Bearer HEALTH_ADMIN_TOKEN).
 type HealthResponse struct {
 	OK               bool   `json:"ok"`
 	Service          string `json:"service"`

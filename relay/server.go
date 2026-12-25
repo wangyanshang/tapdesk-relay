@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,8 @@ type Server struct {
 	startTime time.Time
 	upgrader  websocket.Upgrader
 	pairRL    *IPRateLimiter
+	hostRL    *IPRateLimiter
+	tunnelRL  *IPRateLimiter
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -75,6 +78,8 @@ func NewServer(cfg Config) *Server {
 			},
 		},
 		pairRL:           NewIPRateLimiter(cfg.PairRateLimitPerMin, time.Minute),
+		hostRL:           NewIPRateLimiter(cfg.HostRateLimitPerMin, time.Minute),
+		tunnelRL:         NewIPRateLimiter(cfg.TunnelRateLimitPerMin, time.Minute),
 		ctx:              ctx,
 		cancel:           cancel,
 		hosts:            make(map[string]*hostConn),
@@ -111,9 +116,44 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+func writeRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Retry-After", "60")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write([]byte(`{"ok":false,"error":"rate_limited"}`))
+}
+
+func (s *Server) isHealthAdminAuthorized(r *http.Request) bool {
+	if s.cfg.HealthAdminToken == "" {
+		return false
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) < 7 || !strings.EqualFold(auth[:7], "bearer ") {
+		return false
+	}
+	token := strings.TrimSpace(auth[7:])
+	return ConstantTimeTokenEqual(token, s.cfg.HealthAdminToken)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	if !s.isHealthAdminAuthorized(r) {
+		_ = json.NewEncoder(w).Encode(MinimalHealthResponse{
+			OK:      true,
+			Service: ServiceName,
+			Version: Version,
+		})
 		return
 	}
 
@@ -133,17 +173,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		MemoryAllocBytes: ms.Alloc,
 		UptimeSec:        int64(time.Since(s.startTime).Seconds()),
 	}
-
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleWSHost(w http.ResponseWriter, r *http.Request) {
+	if !s.hostRL.Allow(ClientIPWithPolicy(r, s.cfg.TrustProxyHeaders)) {
+		writeRateLimited(w)
+		return
+	}
 	rawConn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -323,10 +360,7 @@ func (s *Server) findHostBySlotLocked(slot string) *hostConn {
 func (s *Server) handleWSPairClient(w http.ResponseWriter, r *http.Request) {
 	// Per-IP rolling-window anti-brute-force rate limit before WebSocket upgrade.
 	if !s.pairRL.Allow(ClientIPWithPolicy(r, s.cfg.TrustProxyHeaders)) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"rate_limited"}`))
+		writeRateLimited(w)
 		return
 	}
 
@@ -474,6 +508,10 @@ func (s *Server) handleWSPairHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWSTunnel(w http.ResponseWriter, r *http.Request) {
+	if !s.tunnelRL.Allow(ClientIPWithPolicy(r, s.cfg.TrustProxyHeaders)) {
+		writeRateLimited(w)
+		return
+	}
 	rawConn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return

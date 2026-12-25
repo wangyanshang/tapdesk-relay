@@ -1,12 +1,15 @@
 {
   "name": "tapdesk-relay-cloudflare",
-  "version": "3.0.0",
+  "version": "3.1.0",
+  "type": "module",
   "private": true,
-  "description": "Zero-cost ($0) Cloudflare Workers + SQLite Hibernatable Durable Objects implementation of TapDesk Relay Protocol v3",
+  "description": "Zero-cost ($0) Cloudflare Workers + Sharded SQLite Hibernatable Durable Objects implementation of TapDesk Relay Protocol v3",
   "scripts": {
     "dev": "wrangler dev --port 18911",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:check": "wrangler deploy --dry-run --outdir dist",
+    "test": "node --test --experimental-strip-types test/relay.test.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250429.0",

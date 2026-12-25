@@ -28,7 +28,7 @@ jobs:
       - name: Verify production binary build
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tapdesk-relay .
 
-  cloudflare-typecheck:
+  cloudflare-verify:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -49,3 +49,11 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run typecheck
+
+      - name: Cloudflare Worker unit tests
+        run: npm test
+
+      - name: Cloudflare Worker dry-run bundle check
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: npm run build:check
