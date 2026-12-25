@@ -1,0 +1,16 @@
+# Binaries and build artifacts
+/tapdesk-relay
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
+
+# Local environment overrides
+.env
+.env.*
+
+# OS / IDE metadata
+.DS_Store
+.idea/
+.vscode/

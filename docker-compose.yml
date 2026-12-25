@@ -1,0 +1,29 @@
+services:
+  tapdesk-relay:
+    build: .
+    container_name: tapdesk-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18910:18910"
+    environment:
+      PORT: "18910"
+      LISTEN_ADDR: "0.0.0.0:18910"
+      TRUST_PROXY_HEADERS: "private"
+      MAX_REGISTERED_HOSTS: "1000"
+      MAX_ACTIVE_TUNNELS: "50"
+      MAX_TUNNELS_PER_HOST: "4"
+      MAX_TUNNEL_BYTES_PER_SEC: "2621440"
+      PAIR_RATE_LIMIT_PER_MIN: "10"
+      TUNNEL_IDLE_TIMEOUT: "10m"
+      HOST_HEARTBEAT_TIMEOUT: "75s"
+      WRITE_TIMEOUT: "30s"
+      CONTROL_WRITE_TIMEOUT: "10s"
+      READ_HEADER_TIMEOUT: "10s"
+      HTTP_IDLE_TIMEOUT: "120s"
+      MEMORY_LIMIT_MIB: "64"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18910/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
