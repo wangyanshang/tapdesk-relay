@@ -11,6 +11,7 @@ export const CLOSE_TOO_MANY_REQUESTS = 4429;
 
 export const DEFAULT_SHARD_COUNT = 16;
 export const MAX_SHARD_COUNT = 256;
+export const MAX_HOST_ID_LENGTH = 128;
 export const DEFAULT_MAX_TUNNEL_BYTES_PER_SEC = 2_621_440; // 2.5 MiB/s matching Terms
 export const DEFAULT_BANDWIDTH_WINDOW_MS = 10_000; // 10s sliding window => 25 MiB burst-tolerant budget
 export const DEFAULT_BANDWIDTH_BUCKET_SPAN_MS = 200; // 50 sub-buckets across 10s (O(1) memory)
@@ -110,9 +111,25 @@ export function fnv1a32(input: string): number {
   return hash >>> 0;
 }
 
+/**
+ * Canonicalizes a hostId to trimmed UPPERCASE so lowercase (e.g. Windows v1.1.0),
+ * mixed-case, and uppercase (Mac / iOS) UUIDs route to the exact same shard and
+ * match identically across all lookups, SQLite directories, and tunnel limits.
+ * Returns "" for empty, whitespace-only, non-string, oversized, or control/whitespace-containing IDs.
+ */
+export function normalizeHostId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_HOST_ID_LENGTH) return "";
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(trimmed)) return "";
+  const upper = trimmed.toUpperCase();
+  if (upper.length > MAX_HOST_ID_LENGTH) return "";
+  return upper;
+}
+
 export function shardForHostId(hostId: string, shardCount: number): number {
   const count = Math.max(1, Math.min(shardCount, MAX_SHARD_COUNT));
-  return fnv1a32(hostId) % count;
+  return fnv1a32(normalizeHostId(hostId)) % count;
 }
 
 export function pairDirBucketForSlot(slot: string, bucketCount: number): number {
@@ -370,7 +387,9 @@ export function canDeletePairSlot(
   reqHostId: string,
   reqConnId: string
 ): boolean {
-  if (!reqHostId || existing.hostId !== reqHostId) {
+  const canonicalReq = normalizeHostId(reqHostId);
+  const canonicalExisting = normalizeHostId(existing.hostId);
+  if (!canonicalReq || canonicalExisting !== canonicalReq) {
     return false;
   }
   if (!reqConnId) {

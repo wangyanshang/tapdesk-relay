@@ -5,7 +5,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
+	"strings"
+	"unicode"
 )
+
+// MaxHostIDLength caps accepted hostId length to protect maps and logs.
+const MaxHostIDLength = 128
 
 // WebSocket custom close codes defined by TapDesk Relay Protocol v3.
 const (
@@ -84,6 +89,27 @@ type TunnelReadyMessage struct {
 	Type      string `json:"type"`
 	SessionID string `json:"sessionId"`
 	Target    string `json:"target"`
+}
+
+// NormalizeHostID canonicalizes a hostId to trimmed UPPERCASE so lowercase
+// (e.g. Windows v1.1.0), mixed-case, and uppercase (Mac / iOS) UUIDs match
+// identically across host registration, tunnel lookup, and per-host limits.
+// Returns "" for empty, whitespace-only, oversized, or control/whitespace-containing IDs.
+func NormalizeHostID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > MaxHostIDLength {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	upper := strings.ToUpper(trimmed)
+	if len(upper) > MaxHostIDLength {
+		return ""
+	}
+	return upper
 }
 
 // ConstantTimeTokenEqual compares two auth tokens in constant time regardless of length.

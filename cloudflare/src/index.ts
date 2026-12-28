@@ -9,8 +9,8 @@ import {
   CLOSE_UNAUTHORIZED,
   HOST_ROUTE_REFRESH_INTERVAL_MS,
   HOST_ROUTE_TTL_MS,
-  RelayEnvVars,
-  RelayLimits,
+  type RelayEnvVars,
+  type RelayLimits,
   SERVICE_NAME,
   SlidingWindowByteLimiter,
   TokenBucketRateLimiter,
@@ -22,6 +22,7 @@ import {
   isAuthorizedHealthRequest,
   isWireCloseCode,
   loadLimits,
+  normalizeHostId,
   pairDirBucketForSlot,
   pairDirDOName,
   parseSessionShard,
@@ -254,6 +255,10 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     try {
       const att = ws.deserializeAttachment() as SocketAttachment | null;
       if (!att || typeof att !== "object") return null;
+      if (att.hostId) {
+        const canonical = normalizeHostId(att.hostId);
+        if (canonical) att.hostId = canonical;
+      }
       const rt: SocketRuntime = {
         attachment: att,
         lastActivity: att.lastActivity,
@@ -311,9 +316,15 @@ export class TapDeskRelayHub extends DurableObject<Env> {
   }
 
   private findHostById(hostId: string): { ws: WebSocket; rt: SocketRuntime } | null {
+    const canonical = normalizeHostId(hostId);
+    if (!canonical) return null;
     for (const ws of this.ctx.getWebSockets("host")) {
       const rt = this.getRuntime(ws);
-      if (rt && rt.attachment.registered && rt.attachment.hostId === hostId) {
+      if (
+        rt &&
+        rt.attachment.registered &&
+        normalizeHostId(rt.attachment.hostId) === canonical
+      ) {
         return { ws, rt };
       }
     }
@@ -346,6 +357,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
   }
 
   private countTunnels(hostId?: string): { total: number; forHost: number; active: number } {
+    const canonical = hostId !== undefined ? normalizeHostId(hostId) : "";
     let total = 0;
     let forHost = 0;
     let active = 0;
@@ -353,7 +365,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       const rt = this.getRuntime(ws);
       if (!rt || rt.attachment.role !== "tun_client") continue;
       total++;
-      if (hostId && rt.attachment.hostId === hostId) forHost++;
+      if (canonical && normalizeHostId(rt.attachment.hostId) === canonical) forHost++;
       if (rt.attachment.peerReady) active++;
     }
     return { total, forHost, active };
@@ -469,13 +481,20 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     connId: string,
     shard: number
   ): Promise<void> {
-    if (!slot || this.limits.shardCount <= 1) return;
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!slot || !canonicalHostId || this.limits.shardCount <= 1) return;
     const ttlMs = Math.max(this.limits.hostHeartbeatTTLSec * 1000 + 30_000, 120_000);
     const stub = this.getPairDirStub(slot);
     await stub.fetch("https://internal/_internal/slot", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slot, hostId, connId, shard, expiresAt: Date.now() + ttlMs }),
+      body: JSON.stringify({
+        slot,
+        hostId: canonicalHostId,
+        connId,
+        shard,
+        expiresAt: Date.now() + ttlMs,
+      }),
     });
   }
 
@@ -484,12 +503,13 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     hostId: string,
     connId: string
   ): Promise<void> {
-    if (!slot || this.limits.shardCount <= 1) return;
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!slot || !canonicalHostId || this.limits.shardCount <= 1) return;
     const stub = this.getPairDirStub(slot);
     await stub.fetch("https://internal/_internal/slot", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slot, hostId, connId }),
+      body: JSON.stringify({ slot, hostId: canonicalHostId, connId }),
     });
   }
 
@@ -502,7 +522,8 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     newCurrent: string,
     newPrev: string
   ): Promise<void> {
-    if (this.limits.shardCount <= 1) return;
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!canonicalHostId || this.limits.shardCount <= 1) return;
     const keep = new Set<string>();
     if (newCurrent) keep.add(newCurrent);
     if (newPrev) keep.add(newPrev);
@@ -510,11 +531,15 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     const tasks: Promise<void>[] = [];
     for (const oldSlot of [oldCurrent, oldPrev]) {
       if (oldSlot && !keep.has(oldSlot)) {
-        tasks.push(this.deletePairSlotRemote(oldSlot, hostId, connId).catch(() => undefined));
+        tasks.push(
+          this.deletePairSlotRemote(oldSlot, canonicalHostId, connId).catch(() => undefined)
+        );
       }
     }
     for (const slot of keep) {
-      tasks.push(this.upsertPairSlotRemote(slot, hostId, connId, shard).catch(() => undefined));
+      tasks.push(
+        this.upsertPairSlotRemote(slot, canonicalHostId, connId, shard).catch(() => undefined)
+      );
     }
     if (tasks.length > 0) {
       await Promise.all(tasks);
@@ -526,15 +551,16 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     actualShard: number,
     connId: string
   ): Promise<void> {
-    if (this.limits.shardCount <= 1) return;
-    const canonicalShard = shardForHostId(hostId, this.limits.shardCount);
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!canonicalHostId || this.limits.shardCount <= 1) return;
+    const canonicalShard = shardForHostId(canonicalHostId, this.limits.shardCount);
     const ttlMs = Math.max(this.limits.hostHeartbeatTTLSec * 2000, HOST_ROUTE_TTL_MS);
     if (canonicalShard === actualShard) {
       // Check if an older connection for this hostId lived on another shard and evict it.
-      const prev = this.lookupLocalHostRoute(hostId);
+      const prev = this.lookupLocalHostRoute(canonicalHostId);
       if (prev && prev.shard !== actualShard) {
-        this.deleteLocalHostRoute(hostId, prev.connId);
-        await this.evictRemoteHost(prev.shard, hostId, connId).catch(() => undefined);
+        this.deleteLocalHostRoute(canonicalHostId, prev.connId);
+        await this.evictRemoteHost(prev.shard, canonicalHostId, connId).catch(() => undefined);
       }
       return;
     }
@@ -543,7 +569,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        hostId,
+        hostId: canonicalHostId,
         shard: actualShard,
         connId,
         expiresAt: Date.now() + ttlMs,
@@ -556,14 +582,15 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     actualShard: number,
     connId: string
   ): Promise<void> {
-    if (this.limits.shardCount <= 1) return;
-    const canonicalShard = shardForHostId(hostId, this.limits.shardCount);
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!canonicalHostId || this.limits.shardCount <= 1) return;
+    const canonicalShard = shardForHostId(canonicalHostId, this.limits.shardCount);
     if (canonicalShard === actualShard) return;
     const canonicalStub = this.getShardStub(canonicalShard);
     await canonicalStub.fetch("https://internal/_internal/host-route", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hostId, connId }),
+      body: JSON.stringify({ hostId: canonicalHostId, connId }),
     });
   }
 
@@ -572,32 +599,45 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     hostId: string,
     exceptConnId: string
   ): Promise<void> {
+    const canonicalHostId = normalizeHostId(hostId);
+    if (!canonicalHostId) return;
     const stub = this.getShardStub(targetShard);
     await stub.fetch("https://internal/_internal/evict-host", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hostId, exceptConnId }),
+      body: JSON.stringify({ hostId: canonicalHostId, exceptConnId }),
     });
   }
 
   private lookupLocalHostRoute(hostId: string): HostRouteEntry | null {
+    const canonical = normalizeHostId(hostId);
+    if (!canonical) return null;
     const now = Date.now();
-    const mem = this.hostRoutesMem.get(hostId);
+    const mem = this.hostRoutesMem.get(canonical);
     if (mem) {
       if (mem.expiresAt > now) return mem;
-      this.hostRoutesMem.delete(hostId);
+      this.hostRoutesMem.delete(canonical);
     }
     this.ensureDirectorySQL();
-    const rows = this.ctx.storage.sql
-      .exec<{ shard: number; conn_id: string; expires_at: number }>(
-        "SELECT shard, conn_id, expires_at FROM host_routes WHERE host_id = ?",
-        hostId
+    let rows = this.ctx.storage.sql
+      .exec<{ host_id: string; shard: number; conn_id: string; expires_at: number }>(
+        "SELECT host_id, shard, conn_id, expires_at FROM host_routes WHERE host_id = ?",
+        canonical
       )
       .toArray();
+    if (rows.length === 0) {
+      // Seamless fallback for any pre-normalization lowercase rows persisted before deploy.
+      rows = this.ctx.storage.sql
+        .exec<{ host_id: string; shard: number; conn_id: string; expires_at: number }>(
+          "SELECT host_id, shard, conn_id, expires_at FROM host_routes WHERE UPPER(host_id) = ? ORDER BY expires_at DESC",
+          canonical
+        )
+        .toArray();
+    }
     if (rows.length === 0) return null;
     const row = rows[0];
     if (row.expires_at <= now) {
-      this.ctx.storage.sql.exec("DELETE FROM host_routes WHERE host_id = ?", hostId);
+      this.ctx.storage.sql.exec("DELETE FROM host_routes WHERE host_id = ?", row.host_id);
       return null;
     }
     const entry: HostRouteEntry = {
@@ -605,45 +645,54 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       connId: row.conn_id,
       expiresAt: row.expires_at,
     };
-    this.hostRoutesMem.set(hostId, entry);
+    this.hostRoutesMem.set(canonical, entry);
     return entry;
   }
 
   private saveLocalHostRoute(hostId: string, entry: HostRouteEntry): void {
+    const canonical = normalizeHostId(hostId);
+    if (!canonical) return;
     const now = Date.now();
     this.ensureDirectorySQL();
     sweepExpiredMap(this.hostRoutesMem, now);
     this.ctx.storage.sql.exec("DELETE FROM host_routes WHERE expires_at <= ?", now);
     this.ctx.storage.sql.exec(
+      "DELETE FROM host_routes WHERE UPPER(host_id) = ? AND host_id != ?",
+      canonical,
+      canonical
+    );
+    this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO host_routes (host_id, shard, conn_id, expires_at) VALUES (?, ?, ?, ?)",
-      hostId,
+      canonical,
       entry.shard,
       entry.connId,
       entry.expiresAt
     );
-    this.hostRoutesMem.set(hostId, entry);
+    this.hostRoutesMem.set(canonical, entry);
   }
 
   private deleteLocalHostRoute(hostId: string, connId: string): void {
-    const mem = this.hostRoutesMem.get(hostId);
+    const canonical = normalizeHostId(hostId);
+    if (!canonical) return;
+    const mem = this.hostRoutesMem.get(canonical);
     if (mem && (!connId || mem.connId === connId)) {
-      this.hostRoutesMem.delete(hostId);
+      this.hostRoutesMem.delete(canonical);
     }
     this.ensureDirectorySQL();
     if (connId) {
       this.ctx.storage.sql.exec(
-        "DELETE FROM host_routes WHERE host_id = ? AND conn_id = ?",
-        hostId,
+        "DELETE FROM host_routes WHERE UPPER(host_id) = ? AND conn_id = ?",
+        canonical,
         connId
       );
     } else {
-      this.ctx.storage.sql.exec("DELETE FROM host_routes WHERE host_id = ?", hostId);
+      this.ctx.storage.sql.exec("DELETE FROM host_routes WHERE UPPER(host_id) = ?", canonical);
     }
   }
 
   private cleanupHostExternalIndexes(att: SocketAttachment): void {
-    if (!att.hostId || this.limits.shardCount <= 1) return;
-    const hostId = att.hostId;
+    const hostId = normalizeHostId(att.hostId);
+    if (!hostId || this.limits.shardCount <= 1) return;
     const shard = att.shardIndex ?? this.shardIndex;
     const connId = att.connId ?? "";
     const slots = [att.pairSlotHash ?? "", att.prevPairSlotHash ?? ""].filter(Boolean);
@@ -687,7 +736,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         return Response.json({ found: false });
       }
       const entry: PairSlotEntry = {
-        hostId: row.host_id,
+        hostId: normalizeHostId(row.host_id) || row.host_id,
         connId: row.conn_id ?? "",
         shard: row.shard,
         expiresAt: row.expires_at,
@@ -704,7 +753,8 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         shard?: number;
         expiresAt?: number;
       };
-      if (!body.slot || !body.hostId || typeof body.shard !== "number") {
+      const hostId = normalizeHostId(body.hostId);
+      if (!body.slot || !hostId || typeof body.shard !== "number") {
         return new Response("bad request", { status: 400 });
       }
       const connId = body.connId ?? "";
@@ -714,13 +764,13 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO pair_slots (slot, host_id, conn_id, shard, expires_at) VALUES (?, ?, ?, ?, ?)",
         body.slot,
-        body.hostId,
+        hostId,
         connId,
         body.shard,
         expiresAt
       );
       this.pairSlotsMem.set(body.slot, {
-        hostId: body.hostId,
+        hostId,
         connId,
         shard: body.shard,
         expiresAt,
@@ -735,24 +785,25 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         hostId?: string;
         connId?: string;
       };
-      if (body.slot && body.hostId) {
+      const hostId = normalizeHostId(body.hostId);
+      if (body.slot && hostId) {
         const reqConnId = body.connId ?? "";
         const mem = this.pairSlotsMem.get(body.slot);
-        if (mem && canDeletePairSlot(mem, body.hostId, reqConnId)) {
+        if (mem && canDeletePairSlot(mem, hostId, reqConnId)) {
           this.pairSlotsMem.delete(body.slot);
         }
         if (reqConnId) {
           this.ctx.storage.sql.exec(
-            "DELETE FROM pair_slots WHERE slot = ? AND host_id = ? AND (conn_id = ? OR conn_id = '')",
+            "DELETE FROM pair_slots WHERE slot = ? AND UPPER(host_id) = ? AND (conn_id = ? OR conn_id = '')",
             body.slot,
-            body.hostId,
+            hostId,
             reqConnId
           );
         } else {
           this.ctx.storage.sql.exec(
-            "DELETE FROM pair_slots WHERE slot = ? AND host_id = ?",
+            "DELETE FROM pair_slots WHERE slot = ? AND UPPER(host_id) = ?",
             body.slot,
-            body.hostId
+            hostId
           );
         }
       }
@@ -770,12 +821,13 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         connId?: string;
         expiresAt?: number;
       };
-      if (!body.hostId || typeof body.shard !== "number" || !body.connId) {
+      const hostId = normalizeHostId(body.hostId);
+      if (!hostId || typeof body.shard !== "number" || !body.connId) {
         return new Response("bad request", { status: 400 });
       }
 
       // Evict any local connection on this canonical shard for the same hostId
-      const localExisting = this.findHostById(body.hostId);
+      const localExisting = this.findHostById(hostId);
       if (localExisting && localExisting.rt.attachment.connId !== body.connId) {
         localExisting.rt.attachment.registered = false;
         this.persistAttachment(localExisting.ws, localExisting.rt.attachment);
@@ -783,12 +835,12 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       }
 
       // Evict any prior remote shard holding this hostId
-      const prev = this.lookupLocalHostRoute(body.hostId);
+      const prev = this.lookupLocalHostRoute(hostId);
       if (prev && prev.shard !== body.shard) {
-        await this.evictRemoteHost(prev.shard, body.hostId, body.connId).catch(() => undefined);
+        await this.evictRemoteHost(prev.shard, hostId, body.connId).catch(() => undefined);
       }
 
-      this.saveLocalHostRoute(body.hostId, {
+      this.saveLocalHostRoute(hostId, {
         shard: body.shard,
         connId: body.connId,
         expiresAt: body.expiresAt ?? Date.now() + HOST_ROUTE_TTL_MS,
@@ -801,8 +853,9 @@ export class TapDeskRelayHub extends DurableObject<Env> {
 
     if (request.method === "DELETE") {
       const body = (await request.json()) as { hostId?: string; connId?: string };
-      if (body.hostId) {
-        this.deleteLocalHostRoute(body.hostId, body.connId ?? "");
+      const hostId = normalizeHostId(body.hostId);
+      if (hostId) {
+        this.deleteLocalHostRoute(hostId, body.connId ?? "");
       }
       return Response.json({ ok: true });
     }
@@ -815,8 +868,9 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       return new Response("method not allowed", { status: 405 });
     }
     const body = (await request.json()) as { hostId?: string; exceptConnId?: string };
-    if (body.hostId) {
-      const existing = this.findHostById(body.hostId);
+    const hostId = normalizeHostId(body.hostId);
+    if (hostId) {
+      const existing = this.findHostById(hostId);
       if (existing && existing.rt.attachment.connId !== body.exceptConnId) {
         existing.rt.attachment.registered = false;
         this.persistAttachment(existing.ws, existing.rt.attachment);
@@ -935,7 +989,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         role: "pair_client",
         shardIndex: this.shardIndex,
         sessionId,
-        hostId: host.rt.attachment.hostId,
+        hostId: normalizeHostId(host.rt.attachment.hostId) || undefined,
         peerReady: false,
         createdAt: now,
         lastActivity: now,
@@ -971,7 +1025,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         role: "pair_host",
         shardIndex: this.shardIndex,
         sessionId,
-        hostId: pending.rt.attachment.hostId,
+        hostId: normalizeHostId(pending.rt.attachment.hostId) || undefined,
         peerReady: true,
         createdAt: now,
         lastActivity: now,
@@ -1012,7 +1066,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
   }
 
   private async handleWSTunnelClient(request: Request, url: URL): Promise<Response> {
-    const hostId = url.searchParams.get("hostId") ?? "";
+    const hostId = normalizeHostId(url.searchParams.get("hostId"));
     const auth = url.searchParams.get("auth") ?? "";
     const target = url.searchParams.get("target") ?? "";
     if (!hostId || !auth || (target !== "rfb" && target !== "companion")) {
@@ -1107,7 +1161,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         role: "tun_host",
         shardIndex: this.shardIndex,
         sessionId,
-        hostId: pending.rt.attachment.hostId,
+        hostId: normalizeHostId(pending.rt.attachment.hostId) || undefined,
         target: pending.rt.attachment.target,
         peerReady: true,
         createdAt: now,
@@ -1234,12 +1288,13 @@ export class TapDeskRelayHub extends DurableObject<Env> {
     }
 
     if (!att.registered) {
-      if (msg.type !== "host.register" || !msg.hostId || !msg.hostAuthToken) {
+      const hostId = normalizeHostId(msg.hostId);
+      if (msg.type !== "host.register" || !hostId || !msg.hostAuthToken) {
         safeClose(ws, CLOSE_BAD_REQUEST, "invalid_register");
         return;
       }
 
-      const existing = this.findHostById(msg.hostId);
+      const existing = this.findHostById(hostId);
       if (!existing && this.countRegisteredHosts() >= this.limits.maxRegisteredHosts) {
         safeClose(ws, CLOSE_TOO_MANY_REQUESTS, "host_limit");
         return;
@@ -1255,7 +1310,7 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       att.registered = true;
       att.shardIndex = shardIdx;
       att.connId = connId;
-      att.hostId = msg.hostId;
+      att.hostId = hostId;
       att.hostAuthToken = msg.hostAuthToken;
       att.pairSlotHash = msg.pairSlotHash ?? "";
       att.prevPairSlotHash = msg.prevPairSlotHash ?? "";
@@ -1265,9 +1320,9 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       this.persistAttachment(ws, att, now);
 
       await Promise.all([
-        this.registerCanonicalHostRoute(msg.hostId, shardIdx, connId),
+        this.registerCanonicalHostRoute(hostId, shardIdx, connId),
         this.syncHostSlotsRemote(
-          msg.hostId,
+          hostId,
           connId,
           shardIdx,
           "",
@@ -1293,16 +1348,20 @@ export class TapDeskRelayHub extends DurableObject<Env> {
         // Persist lastActivity on every low-frequency control ping (~1/25s) so DO hibernation
         // always wakes with an exact heartbeat timestamp (unlike 60fps binary video frames).
         const lastRefreshed = Math.max(att.lastRouteRefreshAt ?? 0, rt.lastRouteRefreshAt);
-        if (att.hostId && att.connId && this.limits.shardCount > 1) {
+        const hostId = normalizeHostId(att.hostId);
+        if (hostId && att.hostId !== hostId) {
+          att.hostId = hostId;
+        }
+        if (hostId && att.connId && this.limits.shardCount > 1) {
           const shardIdx = att.shardIndex ?? this.shardIndex;
           if (
-            shardForHostId(att.hostId, this.limits.shardCount) !== shardIdx &&
+            shardForHostId(hostId, this.limits.shardCount) !== shardIdx &&
             shouldRefreshHostRoute(lastRefreshed, now, HOST_ROUTE_REFRESH_INTERVAL_MS)
           ) {
             att.lastRouteRefreshAt = now;
             rt.lastRouteRefreshAt = now;
             this.ctx.waitUntil(
-              this.registerCanonicalHostRoute(att.hostId, shardIdx, att.connId).catch(
+              this.registerCanonicalHostRoute(hostId, shardIdx, att.connId).catch(
                 () => undefined
               )
             );
@@ -1315,12 +1374,16 @@ export class TapDeskRelayHub extends DurableObject<Env> {
       case "host.update_code": {
         const oldCurrent = att.pairSlotHash ?? "";
         const oldPrev = att.prevPairSlotHash ?? "";
+        const hostId = normalizeHostId(att.hostId);
+        if (hostId && att.hostId !== hostId) {
+          att.hostId = hostId;
+        }
         att.pairSlotHash = msg.pairSlotHash ?? "";
         att.prevPairSlotHash = msg.prevPairSlotHash ?? "";
         this.persistAttachment(ws, att, now);
-        if (att.hostId) {
+        if (hostId) {
           await this.syncHostSlotsRemote(
-            att.hostId,
+            hostId,
             att.connId ?? "",
             att.shardIndex ?? this.shardIndex,
             oldCurrent,
@@ -1467,7 +1530,7 @@ export default {
         if (!edge.host.allow(ip)) {
           return rateLimitedResponse();
         }
-        const hostIdHint = url.searchParams.get("hostId")?.trim() ?? "";
+        const hostIdHint = normalizeHostId(url.searchParams.get("hostId"));
         const shardIdx = hostIdHint
           ? shardForHostId(hostIdHint, limits.shardCount)
           : Math.floor(Math.random() * limits.shardCount);
@@ -1535,7 +1598,7 @@ export default {
         const role = url.searchParams.get("role") ?? "";
         let shardIdx: number | null = null;
         if (role === "client") {
-          const hostId = url.searchParams.get("hostId") ?? "";
+          const hostId = normalizeHostId(url.searchParams.get("hostId"));
           if (!hostId) {
             return rejectWithWSClose(CLOSE_BAD_REQUEST, "invalid_params");
           }

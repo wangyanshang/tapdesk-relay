@@ -210,13 +210,18 @@ func (s *Server) handleWSHost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var reg HostInboundMessage
-	if err := json.Unmarshal(payload, &reg); err != nil || reg.Type != "host.register" || reg.HostID == "" || reg.HostAuthToken == "" {
+	if err := json.Unmarshal(payload, &reg); err != nil || reg.Type != "host.register" || reg.HostAuthToken == "" {
+		sc.CloseWithCode(CloseBadRequest, "invalid_register")
+		return
+	}
+	hostID := NormalizeHostID(reg.HostID)
+	if hostID == "" {
 		sc.CloseWithCode(CloseBadRequest, "invalid_register")
 		return
 	}
 
 	hc := &hostConn{
-		hostID:           reg.HostID,
+		hostID:           hostID,
 		hostAuthToken:    reg.HostAuthToken,
 		pairSlotHash:     reg.PairSlotHash,
 		prevPairSlotHash: reg.PrevPairSlotHash,
@@ -533,7 +538,7 @@ func (s *Server) handleWSTunnelClient(clientConn *safeConn, r *http.Request) {
 	defer clientConn.Close()
 
 	q := r.URL.Query()
-	hostID := q.Get("hostId")
+	hostID := NormalizeHostID(q.Get("hostId"))
 	auth := q.Get("auth")
 	target := q.Get("target")
 	if hostID == "" || auth == "" || (target != "rfb" && target != "companion") {

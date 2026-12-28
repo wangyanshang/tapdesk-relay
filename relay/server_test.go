@@ -1135,3 +1135,172 @@ func TestTunnelBandwidthCapLiveThrottle(t *testing.T) {
 		t.Fatalf("live tunnel did not enforce MaxTunnelBytesPerSec: transferred %dB in %v", gotBytes, elapsed)
 	}
 }
+
+func TestNormalizeHostIDValidation(t *testing.T) {
+	lower := "550e8400-e29b-41d4-a716-446655440000"
+	upper := "550E8400-E29B-41D4-A716-446655440000"
+	mixed := "  550e8400-E29B-41d4-A716-446655440000 \t "
+
+	if got := NormalizeHostID(lower); got != upper {
+		t.Fatalf("NormalizeHostID(lower) = %q, want %q", got, upper)
+	}
+	if got := NormalizeHostID(upper); got != upper {
+		t.Fatalf("NormalizeHostID(upper) = %q, want %q", got, upper)
+	}
+	if got := NormalizeHostID(mixed); got != upper {
+		t.Fatalf("NormalizeHostID(mixed) = %q, want %q", got, upper)
+	}
+
+	invalidCases := []string{
+		"",
+		"   \t\r\n ",
+		"host with space",
+		"host\nid",
+		"host\x00id",
+		"abc\u0080def",
+		"abc\u0085def",
+		"abc\u0090def",
+		"abc\u009fdef",
+		strings.Repeat("a", MaxHostIDLength+1),
+		strings.Repeat("ɐ", 64), // 128 UTF-8 bytes before uppercasing -> 192 bytes after strings.ToUpper
+		strings.Repeat("ɐ", 43), // 86 UTF-8 bytes before uppercasing -> 129 bytes after strings.ToUpper
+	}
+	for _, raw := range invalidCases {
+		if got := NormalizeHostID(raw); got != "" {
+			t.Fatalf("NormalizeHostID(%q) = %q, want empty string", raw, got)
+		}
+	}
+	maxValid := strings.Repeat("a", MaxHostIDLength)
+	if got := NormalizeHostID(maxValid); got != strings.ToUpper(maxValid) {
+		t.Fatalf("NormalizeHostID(maxValid) length = %d, want %d", len(got), MaxHostIDLength)
+	}
+	expandingValid := strings.Repeat("ɐ", 42) // 84 bytes -> 126 bytes after strings.ToUpper (<= 128)
+	if got := NormalizeHostID(expandingValid); len(got) != 126 {
+		t.Fatalf("NormalizeHostID(expandingValid) length = %d, want 126", len(got))
+	}
+
+	// Idempotency: NormalizeHostID(NormalizeHostID(x)) == NormalizeHostID(x) across all vectors.
+	idempotencyVectors := append(
+		[]string{lower, upper, mixed, maxValid, expandingValid, "my-Mac_Host.01:lab"},
+		invalidCases...,
+	)
+	for _, raw := range idempotencyVectors {
+		once := NormalizeHostID(raw)
+		if len(once) > MaxHostIDLength {
+			t.Fatalf("NormalizeHostID(%q) exceeded MaxHostIDLength: %d", raw, len(once))
+		}
+		if twice := NormalizeHostID(once); twice != once {
+			t.Fatalf("NormalizeHostID not idempotent for %q: once=%q twice=%q", raw, once, twice)
+		}
+	}
+}
+
+func TestHostIDCaseInsensitiveMatrixAndGuards(t *testing.T) {
+	cfg := newTestConfig()
+	cfg.MaxTunnelsPerHost = 2
+	srv := NewServer(cfg)
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	lowerUUID := "550e8400-e29b-41d4-a716-446655440000"
+	upperUUID := strings.ToUpper(lowerUUID)
+	mixedHost := "550e8400-E29B-41d4-A716-446655440000"
+	mixedClient := "550E8400-e29b-41D4-a716-446655440000"
+	auth := makeHostAuthToken([]byte("case-matrix-shared-key-32-bytes!"))
+
+	matrix := []struct {
+		name     string
+		hostID   string
+		clientID string
+	}{
+		{name: "lower host + UPPER client (Win 1.1.0 + iOS)", hostID: lowerUUID, clientID: upperUUID},
+		{name: "UPPER host + lower client", hostID: upperUUID, clientID: lowerUUID},
+		{name: "mixed host + mixed client", hostID: mixedHost, clientID: mixedClient},
+		{name: "UPPER host + UPPER client (Mac + iOS)", hostID: upperUUID, clientID: upperUUID},
+	}
+
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			hostCtrl := registerHost(t, ts, tc.hostID, auth, "", "")
+			c, h, _ := openTunnelPair(t, ts, hostCtrl, tc.clientID, auth, "rfb")
+
+			payload := []byte("MT3E-CASE-CHECK-" + tc.name)
+			if err := c.WriteMessage(websocket.BinaryMessage, payload); err != nil {
+				t.Fatalf("client write failed: %v", err)
+			}
+			mt, got, err := h.ReadMessage()
+			if err != nil || mt != websocket.BinaryMessage || !bytes.Equal(got, payload) {
+				t.Fatalf("host read mismatch: mt=%d err=%v got=%q", mt, err, got)
+			}
+
+			_ = c.Close()
+			_ = h.Close()
+			_ = hostCtrl.Close()
+			waitHealth(t, ts, 0, 0)
+		})
+	}
+
+	// Empty / whitespace / invalid / C1-control / Unicode-expanding hostId still rejected on /ws/host and /ws/tunnel.
+	for _, badID := range []string{
+		"",
+		"   ",
+		"bad host",
+		"bad\nid",
+		"abc\u0085def",
+		"abc\u0090def",
+		strings.Repeat("z", MaxHostIDLength+1),
+		strings.Repeat("ɐ", 64),
+	} {
+		hc, _, err := websocket.DefaultDialer.Dial(wsURL(ts, "/ws/host"), nil)
+		if err != nil {
+			t.Fatalf("dial /ws/host failed: %v", err)
+		}
+		_ = hc.WriteJSON(HostInboundMessage{
+			Type:          "host.register",
+			HostID:        badID,
+			HostAuthToken: auth,
+		})
+		expectCloseCode(t, hc, CloseBadRequest, "invalid_register")
+		_ = hc.Close()
+
+		tc, _, err := websocket.DefaultDialer.Dial(
+			wsURL(ts, fmt.Sprintf("/ws/tunnel?role=client&hostId=%s&auth=%s&target=rfb",
+				url.QueryEscape(badID), url.QueryEscape(auth))),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("dial /ws/tunnel with bad hostId failed: %v", err)
+		}
+		expectCloseCode(t, tc, CloseBadRequest, "invalid_params")
+		_ = tc.Close()
+	}
+
+	// Case-insensitive host replacement: lowercase host replaced by UPPERCASE host closes old with 4000.
+	hostLower := registerHost(t, ts, lowerUUID, auth, "", "")
+	defer hostLower.Close()
+	hostUpper := registerHost(t, ts, upperUUID, auth, "", "")
+	defer hostUpper.Close()
+	expectCloseCode(t, hostLower, CloseReplaced, "replaced")
+	waitHealth(t, ts, 1, 0)
+
+	// Per-host tunnel limit (MaxTunnelsPerHost=2) enforced across mixed case.
+	c1, h1, _ := openTunnelPair(t, ts, hostUpper, lowerUUID, auth, "rfb")
+	defer c1.Close()
+	defer h1.Close()
+	c2, h2, _ := openTunnelPair(t, ts, hostUpper, upperUUID, auth, "companion")
+	defer c2.Close()
+	defer h2.Close()
+	waitHealth(t, ts, 1, 2)
+
+	over, _, err := websocket.DefaultDialer.Dial(
+		wsURL(ts, fmt.Sprintf("/ws/tunnel?role=client&hostId=%s&auth=%s&target=rfb",
+			url.QueryEscape(mixedClient), url.QueryEscape(auth))),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("dial over per-host limit failed: %v", err)
+	}
+	expectCloseCode(t, over, CloseTooManyRequests, "tunnel_limit")
+	_ = over.Close()
+}
