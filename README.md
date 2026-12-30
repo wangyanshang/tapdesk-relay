@@ -9,6 +9,17 @@
 
 `tapdesk-relay` (`v3.1.0`) lets your phone reach your Mac or Windows PC over 5G/cellular or restrictive NATs without opening firewall ports or installing a VPN — while never seeing your pairing secret, desktop credentials, screen pixels, keystrokes, or clipboard data.
 
+## Get TapDesk
+
+<a href="https://wangyanshang.github.io/tapdesk/">
+  <img src="https://wangyanshang.github.io/tapdesk/og-tapdesk.png" alt="TapDesk — AI Agent Cockpit and Zero-Knowledge Native Mac & Windows Remote Control" width="760" />
+</a>
+
+- **Android — Google Play (LIVE across 178 regions):** [Install TapDesk on Google Play](https://play.google.com/store/apps/details?id=cn.mailezhi.mactap) — Free tier forever over LAN, Tailscale, or your own self-hosted `tapdesk-relay`; optional Pro unlocks managed cloud relay & multi-device perks at **$9.99/yr** (with a 7-day free trial) or **$14.99 lifetime** (one-time purchase).
+- **macOS Companion v2.5.4 (Apple Notarized Universal DMG):** [Download TapDesk-Mac-2.5.4.dmg](https://github.com/wangyanshang/tapdesk-relay/releases/download/mac-v2.5.4/TapDesk-Mac-2.5.4.dmg)
+- **iOS & Apple Watch Public TestFlight (v2.9.7 Free Beta):** [Join Public TestFlight](https://testflight.apple.com/join/YtPqT7DB)
+- **Website & 15s Live Demo:** [wangyanshang.github.io/tapdesk](https://wangyanshang.github.io/tapdesk/)
+
 - **Zero-Knowledge Ciphertext Forwarding:** Every tunnel frame is end-to-end encrypted between your phone and computer using **MT3E** (ephemeral Curve25519 ECDH + HKDF-SHA256 + AES-256-GCM with monotonic sequence anti-replay). The relay only forwards opaque binary WebSocket frames.
 - **Spike-Hardened Sharded Architecture (`v3.1.0`):** Cloudflare Workers routes hosts and tunnels across deterministic Durable Object shards (`shard-0`..`shard-15`, configurable via `SHARD_COUNT`) plus lightweight pairing-code directory buckets (`pair-dir-0`..`pair-dir-15`), enforces 2.5 MiB/s per-tunnel sliding-window bandwidth limits, eliminates per-frame `serializeAttachment()` overhead, and defends `/ws/host`, `/ws/pair`, and `/ws/tunnel` with zero-SQLite in-memory per-IP token-bucket rate limiting.
 - **Minimal Public `/health` + Admin Telemetry Gate:** Public `GET /health` returns only `{"ok":true,"service":"tapdesk-relay","version":"3.1.0"}` without exposing live host/tunnel counts; detailed metrics are gated behind `Authorization: Bearer <HEALTH_ADMIN_TOKEN>`.
