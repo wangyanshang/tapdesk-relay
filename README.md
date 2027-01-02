@@ -16,7 +16,7 @@
 </a>
 
 - **Android — Google Play (LIVE across 178 regions):** [Install TapDesk on Google Play](https://play.google.com/store/apps/details?id=cn.mailezhi.mactap) — Free tier forever over LAN, Tailscale, or your own self-hosted `tapdesk-relay`; optional Pro unlocks managed cloud relay & multi-device perks at **$9.99/yr** (with a 7-day free trial) or **$14.99 lifetime** (one-time purchase).
-- **macOS Companion v2.5.4 (Apple Notarized Universal DMG):** [Download TapDesk-Mac-2.5.4.dmg](https://github.com/wangyanshang/tapdesk-relay/releases/download/mac-v2.5.4/TapDesk-Mac-2.5.4.dmg)
+- **macOS Companion v2.5.5 (Apple Notarized Universal DMG):** [Download TapDesk-Mac-2.5.5.dmg](https://github.com/wangyanshang/tapdesk/releases/download/mac-v2.5.5/TapDesk-Mac-2.5.5.dmg) (`SHA-256: 71feb3efde059fbafa2a40f56b15e18c557da2e1cfcd33ae10ae82f2081b17e1`)
 - **iOS & Apple Watch Public TestFlight (v2.9.7 Free Beta):** [Join Public TestFlight](https://testflight.apple.com/join/YtPqT7DB)
 - **Website & 15s Live Demo:** [wangyanshang.github.io/tapdesk](https://wangyanshang.github.io/tapdesk/)
 
